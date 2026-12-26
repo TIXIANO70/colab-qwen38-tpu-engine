@@ -136,11 +136,13 @@ def _flags() -> dict[str, Any]:
 
 
 def _libtpu_version() -> str:
-    """Return installed `libtpu` version or `'none'` on non-TPU / CPU-only environments."""
-    try:
-        return importlib.metadata.version("libtpu")
-    except importlib.metadata.PackageNotFoundError:
-        return "none"
+    """Return installed `libtpu` (or `libtpu-nightly`) version, or `'none'` on CPU-only environments."""
+    for pkg in ("libtpu", "libtpu-nightly"):
+        try:
+            return importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return "none"
 
 
 def _import_all_modules(log: Callable[..., Any]) -> None:

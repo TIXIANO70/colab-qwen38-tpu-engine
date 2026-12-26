@@ -4,7 +4,7 @@ Zero PyTorch or third-party safetensors dependency: parses SafeTensors headers
 directly over mmap with strict bounds/traversal validation (preserving legitimate
 HF Hub symlinks), copies tensors under lock before closing mmaps (zero BufferError),
 skips vision tower weights (model.visual.*), applies verified per-chip GDN and
-Full Attention permutations, quantizes W8A16 per layer in host threads, and places
+Full Attention permutations, quantizes W8A16/W4A16 per layer in host threads, and places
 every super-block strictly on the main thread onto the target 2D ("kv", "rep") mesh.
 """
 
@@ -27,7 +27,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from engine.config import Cfg
-from engine.quant8 import eligible, expand_specs, quantize_host_1d, scale_axis
+from engine.quant8 import eligible, expand_specs, quantize_host_1d, quantize_host_w4, scale_axis
 
 _LOG = logging.getLogger(__name__)
 
@@ -105,13 +105,20 @@ class SafeTensorsMmap:
             weight_map = index.get("weight_map")
             if not isinstance(weight_map, dict) or not weight_map:
                 raise ValueError(f"Invalid or empty weight_map in {index_path.name}")
+            shard_tensors: dict[Path, list[str]] = {}
             for tensor_name, rel_file in weight_map.items():
                 if not isinstance(tensor_name, str) or not tensor_name:
                     raise ValueError(f"Invalid tensor name in weight_map: {tensor_name!r}")
                 shard_path = _resolve_index_shard_path(self._root, rel_file)
+                shard_tensors.setdefault(shard_path, []).append(tensor_name)
+            for shard_path, tensor_names in shard_tensors.items():
                 if not shard_path.is_file():
-                    raise FileNotFoundError(f"Missing shard referenced by index: {shard_path.name}")
-                self._weight_map[tensor_name] = shard_path
+                    if any(not name.startswith("model.visual.") for name in tensor_names):
+                        raise FileNotFoundError(f"Missing shard referenced by index: {shard_path.name}")
+                    _LOG.debug("Skipping missing vision-only shard: %s", shard_path.name)
+                    continue
+                for tensor_name in tensor_names:
+                    self._weight_map[tensor_name] = shard_path
             return
 
         single_path = self._root / "model.safetensors"
@@ -512,6 +519,9 @@ def _maybe_quantize_leaf(
     spec: P,
     cfg: Cfg,
 ) -> tuple[np.ndarray | dict[str, np.ndarray], P | dict[str, P]]:
+    if cfg.weight_dtype == "w4a16" and eligible(key, arr, spec, min_size=cfg.quant_min_size):
+        qnode = quantize_host_w4(arr, group_size=cfg.quant_group_size)
+        return qnode, expand_specs(qnode, spec)
     if cfg.weight_dtype == "w8a16" and eligible(key, arr, spec, min_size=cfg.quant_min_size):
         qnode = quantize_host_1d(arr, axis=scale_axis(spec))
         return qnode, expand_specs(qnode, spec)
@@ -668,20 +678,25 @@ def _load_embeddings_and_head(
     keys: set[str],
     cfg: Cfg,
     mesh: Mesh | None,
-) -> tuple[Any, Any, Any, dict[str, P]]:
+) -> tuple[Any, Any, Any, dict[str, Any]]:
     """Stream embed, norm, and lm_head sequentially to cap host RAM peak at 1 matrix."""
-    top_specs = _backbone_top_specs()
+    top_specs: dict[str, Any] = dict(_backbone_top_specs())
 
     embed_raw = reader.read_tensor(f"{prefix}embed_tokens.weight")
     if embed_raw.shape != (cfg.vocab_size, cfg.hidden_size):
         raise ValueError(
             f"Expected embed shape {(cfg.vocab_size, cfg.hidden_size)}, got {embed_raw.shape}"
         )
-    embed_np = np.ascontiguousarray(embed_raw.astype(ml_dtypes.bfloat16, copy=False))
-    del embed_raw
-    embed = _place_and_wait(embed_np, top_specs["embed"], mesh)
+    if cfg.quant_embed_lm_head:
+        embed_host: Any = quantize_host_1d(embed_raw, axis=0)
+        del embed_raw
+        top_specs["embed"] = expand_specs(embed_host, top_specs["embed"])
+    else:
+        embed_host = np.ascontiguousarray(embed_raw.astype(ml_dtypes.bfloat16, copy=False))
+        del embed_raw
+    embed = _place_and_wait(embed_host, top_specs["embed"], mesh)
     if mesh is not None:
-        del embed_np
+        del embed_host
 
     norm_np = _as_fp32_1d(reader.read_tensor(f"{prefix}norm.weight"), cfg.hidden_size, "norm")
     norm = _place_and_wait(norm_np, top_specs["norm"], mesh)
@@ -697,14 +712,21 @@ def _load_embeddings_and_head(
             raise ValueError(
                 f"Expected lm_head shape {(cfg.vocab_size, cfg.hidden_size)}, got {lm_raw.shape}"
             )
-        lm_np = np.ascontiguousarray(lm_raw.astype(ml_dtypes.bfloat16, copy=False))
-        del lm_raw
-        lm_head = _place_and_wait(lm_np, top_specs["lm_head"], mesh)
+        if cfg.quant_embed_lm_head:
+            lm_host: Any = quantize_host_1d(lm_raw, axis=0)
+            del lm_raw
+            top_specs["lm_head"] = expand_specs(lm_host, top_specs["lm_head"])
+        else:
+            lm_host = np.ascontiguousarray(lm_raw.astype(ml_dtypes.bfloat16, copy=False))
+            del lm_raw
+        lm_head = _place_and_wait(lm_host, top_specs["lm_head"], mesh)
         if mesh is not None:
-            del lm_np
+            del lm_host
     elif cfg.tie_word_embeddings:
         # Reuse placed embed handle directly (zero duplicate HBM footprint).
         lm_head = embed
+        if cfg.quant_embed_lm_head:
+            top_specs["lm_head"] = expand_specs(lm_head, top_specs["lm_head"])
     else:
         raise KeyError("Missing lm_head.weight with tie_word_embeddings=False")
 
@@ -770,9 +792,9 @@ def load_weights(
     """Stream weights from a SafeTensors checkpoint into the canonical superblock PyTree.
 
     Automatically ignores model.visual.* weights (text-only v1), prepares and quantizes
-    eligible 2D matrices to 1D-scaled W8A16 on host worker threads, and executes all
-    JAX/PJRT device placements strictly on the main thread to preserve TPU thread safety
-    and bound host RAM peaks.
+    eligible 2D matrices to 1D-scaled W8A16 or group-wise W4A16 on host worker threads,
+    and executes all JAX/PJRT device placements strictly on the main thread to preserve
+    TPU thread safety and bound host RAM peaks.
     """
     if mesh is not None:
         n_kv = int(mesh.shape["kv"])
@@ -870,7 +892,7 @@ def init_random_params(
     rng = np.random.default_rng(seed)
     d = cfg.hidden_size
     inter = cfg.intermediate_size
-    top_specs = _backbone_top_specs()
+    top_specs: dict[str, Any] = dict(_backbone_top_specs())
 
     def _bf16(shape: tuple[int, ...]) -> np.ndarray:
         return (rng.standard_normal(shape).astype(np.float32) * scale).astype(ml_dtypes.bfloat16)
@@ -917,9 +939,26 @@ def init_random_params(
         host, spec = _quantize_dict_host(raw, _full_layer_specs(), cfg)
         return _place_and_wait(host, spec, mesh), spec
 
-    embed = _place_and_wait(_bf16((cfg.vocab_size, d)), top_specs["embed"], mesh)
+    embed_raw = _bf16((cfg.vocab_size, d))
+    if cfg.quant_embed_lm_head:
+        embed_host: Any = quantize_host_1d(embed_raw, axis=0)
+        top_specs["embed"] = expand_specs(embed_host, top_specs["embed"])
+    else:
+        embed_host = embed_raw
+    embed = _place_and_wait(embed_host, top_specs["embed"], mesh)
     norm = _place_and_wait(_norm_zero(d), top_specs["norm"], mesh)
-    lm_head = embed if cfg.tie_word_embeddings else _place_and_wait(_bf16((cfg.vocab_size, d)), top_specs["lm_head"], mesh)
+    if cfg.tie_word_embeddings:
+        lm_head = embed
+        if cfg.quant_embed_lm_head:
+            top_specs["lm_head"] = expand_specs(lm_head, top_specs["lm_head"])
+    else:
+        lm_raw = _bf16((cfg.vocab_size, d))
+        if cfg.quant_embed_lm_head:
+            lm_host: Any = quantize_host_1d(lm_raw, axis=0)
+            top_specs["lm_head"] = expand_specs(lm_host, top_specs["lm_head"])
+        else:
+            lm_host = lm_raw
+        lm_head = _place_and_wait(lm_host, top_specs["lm_head"], mesh)
 
     blocks_p: list[dict[str, Any]] = []
     blocks_s: list[dict[str, Any]] = []

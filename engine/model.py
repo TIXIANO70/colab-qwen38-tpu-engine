@@ -24,7 +24,7 @@ from jax import lax
 
 from engine.config import LocalCfg
 from engine.pallas_gdn import pallas_gdn_core
-from engine.quant8 import linear
+from engine.quant8 import is_q8, linear
 
 _ATTN_NEG_INF = -1e30
 _GDN_CHUNK_SIZE = 64
@@ -46,8 +46,31 @@ def identity_reduce(x: jax.Array) -> jax.Array:
 # ---------------------------------------------------------------------------
 
 
-def dot_t(x: jax.Array, w_t: jax.Array) -> jax.Array:
-    """Compute x @ w_t.T in float32 without negative lax.dot_general axes."""
+def dot_t(x: jax.Array, w_t: jax.Array | dict[str, jax.Array]) -> jax.Array:
+    """Compute x @ w_t.T in float32 without negative lax.dot_general axes.
+
+    Supports both dense arrays and 1D-scaled W8A16 dicts (e.g., per-row quantized lm_head
+    with ``{"q": int8[V_local, D], "s_row": float32[V_local]}``).
+    """
+    if is_q8(w_t):
+        q_bf16 = w_t["q"].astype(jnp.bfloat16)
+        if "s_row" in w_t:
+            return (
+                lax.dot_general(
+                    x.astype(jnp.bfloat16),
+                    q_bf16,
+                    (((x.ndim - 1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                * w_t["s_row"].astype(jnp.float32)
+            )
+        x_scaled = (x.astype(jnp.float32) * w_t["s_col"].astype(jnp.float32)).astype(jnp.bfloat16)
+        return lax.dot_general(
+            x_scaled,
+            q_bf16,
+            (((x.ndim - 1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
     if x.dtype != w_t.dtype:
         w_t = w_t.astype(x.dtype)
     prec = lax.Precision.HIGHEST if x.dtype == jnp.float32 else lax.Precision.DEFAULT
@@ -203,9 +226,9 @@ def update_kv_cache(
     """Write K, V [T, H_kv_local, d_h] into single-sequence KV cache safely.
 
     Layout invariants:
-    - When `kv_dtype == "int8"` and `H_kv_local == 1` (TP=8), `ks` and `vs` stay strictly 1D
-      (`{0:T(1024)}`) with zero 2D reshape (preventing 8x sublane padding and preserving in-place
-      `donate_argnums`).
+    - When `kv_dtype == "int8"`, `ks` and `vs` stay strictly 1D (`{0:T(1024)}`) for all
+      `H_kv_local >= 1` with zero 2D reshape (preventing sublane padding and preserving
+      in-place `donate_argnums` in both TP=8 and TP=1).
     - `use_dynamic_slice=False` (prefill / padded buckets): tokens >= valid_len receive strictly
       unique OOB slots `max_len + arange(T)` dropped via `mode="drop", unique_indices=True`.
     - `use_dynamic_slice=True` (decode T=1 / MTP verify T=4): caller guarantees all `T` tokens
@@ -228,8 +251,12 @@ def update_kv_cache(
                 ks_new = lax.dynamic_update_slice(kv_cache["ks"], ks[0], (pos_i32,))
                 vs_new = lax.dynamic_update_slice(kv_cache["vs"], vs[0], (pos_i32,))
             else:
-                ks_new = lax.dynamic_update_slice(kv_cache["ks"].reshape(h_kv, max_len), ks, (0, pos_i32)).reshape(-1)
-                vs_new = lax.dynamic_update_slice(kv_cache["vs"].reshape(h_kv, max_len), vs, (0, pos_i32)).reshape(-1)
+                ks_new = kv_cache["ks"]
+                vs_new = kv_cache["vs"]
+                for h in range(h_kv):
+                    h_off = jnp.int32(h * max_len) + pos_i32
+                    ks_new = lax.dynamic_update_slice(ks_new, ks[h], (h_off,))
+                    vs_new = lax.dynamic_update_slice(vs_new, vs[h], (h_off,))
         else:
             offs = jnp.arange(t_len, dtype=jnp.int32)
             slots = jnp.where(offs < valid_i32, pos_i32 + offs, jnp.int32(max_len) + offs)
@@ -238,12 +265,18 @@ def update_kv_cache(
                 ks_new = kv_cache["ks"].at[slots].set(ks[0], mode="drop", unique_indices=True)
                 vs_new = kv_cache["vs"].at[slots].set(vs[0], mode="drop", unique_indices=True)
             else:
-                ks_new = (
-                    kv_cache["ks"].reshape(h_kv, max_len).at[:, slots].set(ks, mode="drop", unique_indices=True).reshape(-1)
+                ks_new = kv_cache["ks"]
+                vs_new = kv_cache["vs"]
+                in_bounds = (
+                    (offs < valid_i32)
+                    & (pos_i32 + offs >= jnp.int32(0))
+                    & (pos_i32 + offs < jnp.int32(max_len))
                 )
-                vs_new = (
-                    kv_cache["vs"].reshape(h_kv, max_len).at[:, slots].set(vs, mode="drop", unique_indices=True).reshape(-1)
-                )
+                oob_slots = jnp.int32(h_kv * max_len) + offs
+                for h in range(h_kv):
+                    h_slots = jnp.where(in_bounds, jnp.int32(h * max_len) + pos_i32 + offs, oob_slots)
+                    ks_new = ks_new.at[h_slots].set(ks[h], mode="drop", unique_indices=True)
+                    vs_new = vs_new.at[h_slots].set(vs[h], mode="drop", unique_indices=True)
         return {"kv": kv_new, "ks": ks_new, "vs": vs_new}
 
     max_len = kv_cache["k"].shape[1]
@@ -297,12 +330,6 @@ def full_attn_attend_row(
     q_grp = jnp.swapaxes(q, 0, 1).reshape(h_kv, g_rep, t_len, d_h)
     q_prec = lax.Precision.HIGHEST if q.dtype == jnp.float32 else lax.Precision.DEFAULT
 
-    if loc.kv_dtype == "int8" and h_kv > 1:
-        ks_2d = kv_cache["ks"].reshape(h_kv, loc.max_len)
-        vs_2d = kv_cache["vs"].reshape(h_kv, loc.max_len)
-    else:
-        ks_2d = vs_2d = None
-
     def _attend_q_chunk(q_c: jax.Array, q_start_i32: jax.Array) -> jax.Array:
         q_len = q_c.shape[2]
         q_pos = pos_i32 + q_start_i32 + jnp.arange(q_len, dtype=jnp.int32)
@@ -327,9 +354,20 @@ def full_attn_attend_row(
                     ks_blk = lax.dynamic_slice(kv_cache["ks"], (k_start,), (kv_block,))[None, :]
                     vs_blk = lax.dynamic_slice(kv_cache["vs"], (k_start,), (kv_block,))[None, :]
                 else:
-                    assert ks_2d is not None and vs_2d is not None
-                    ks_blk = lax.dynamic_slice(ks_2d, (0, k_start), (h_kv, kv_block))
-                    vs_blk = lax.dynamic_slice(vs_2d, (0, k_start), (h_kv, kv_block))
+                    ks_blk = jnp.stack(
+                        [
+                            lax.dynamic_slice(kv_cache["ks"], (jnp.int32(h * loc.max_len) + k_start,), (kv_block,))
+                            for h in range(h_kv)
+                        ],
+                        axis=0,
+                    )
+                    vs_blk = jnp.stack(
+                        [
+                            lax.dynamic_slice(kv_cache["vs"], (jnp.int32(h * loc.max_len) + k_start,), (kv_block,))
+                            for h in range(h_kv)
+                        ],
+                        axis=0,
+                    )
                 k_blk, v_blk = unpack_kv_int8(kv_blk, ks_blk, vs_blk, out_dtype=q.dtype)
             else:
                 k_blk = lax.dynamic_slice(kv_cache["k"], (0, k_start, 0), (h_kv, kv_block, d_h)).astype(q.dtype)
@@ -1225,7 +1263,16 @@ def forward_backbone_single_device(
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, list[dict[str, jax.Array]], list[list[dict[str, jax.Array]]]]:
     """Single-device (TP=1) full backbone forward returning (logits_fp32, h_norm, kv_caches, gdn_states)."""
-    x = jnp.take(params["embed"], tokens, axis=0)
+    embed = params["embed"]
+    if is_q8(embed):
+        q_tok = jnp.take(embed["q"], tokens, axis=0)
+        if "s_row" in embed:
+            s_tok = jnp.take(embed["s_row"], tokens, axis=0)
+            x = (q_tok.astype(jnp.float32) * s_tok.astype(jnp.float32)[..., None]).astype(jnp.bfloat16)
+        else:
+            x = (q_tok.astype(jnp.float32) * embed["s_col"].astype(jnp.float32)).astype(jnp.bfloat16)
+    else:
+        x = jnp.take(embed, tokens, axis=0)
     new_kvs: list[dict[str, jax.Array]] = []
     new_gdns: list[list[dict[str, jax.Array]]] = []
     for block_p, kv_c, g_states in zip(params["blocks"], kv_caches, gdn_states, strict=True):

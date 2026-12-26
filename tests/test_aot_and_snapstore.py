@@ -245,11 +245,13 @@ def test_aot_hashing_enum_lazy_imports_and_libtpu(tmp_path: Path, monkeypatch: p
     assert aot._stable(jnp.bfloat16) == "dtype:bfloat16"
     assert aot._stable(P("kv", None)) == "P('kv', None)"
 
-    # Missing libtpu package must safely return "none"
+    # Missing libtpu / libtpu-nightly packages must safely return "none"
+    orig_version = importlib.metadata.version
+
     def _missing_libtpu(pkg: str) -> str:
-        if pkg == "libtpu":
-            raise importlib.metadata.PackageNotFoundError("libtpu")
-        return importlib.metadata.version(pkg)
+        if pkg in ("libtpu", "libtpu-nightly"):
+            raise importlib.metadata.PackageNotFoundError(pkg)
+        return orig_version(pkg)
 
     monkeypatch.setattr(importlib.metadata, "version", _missing_libtpu)
     assert aot._libtpu_version() == "none"

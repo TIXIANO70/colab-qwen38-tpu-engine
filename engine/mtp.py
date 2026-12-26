@@ -30,7 +30,7 @@ from engine.model import (
     mlp_swiglu,
     rmsnorm_zero,
 )
-from engine.quant8 import linear
+from engine.quant8 import is_q8, linear
 
 # ---------------------------------------------------------------------------
 # Portable 2D ("kv", "rep") SPMD primitives (inside shard_map)
@@ -60,20 +60,37 @@ def all_gather_tp(x: jax.Array, axis: int) -> jax.Array:
     return lax.all_gather(x, "kv", axis=axis, tiled=True)
 
 
-def embed_lookup(tokens: jax.Array, embed_local: jax.Array) -> jax.Array:
+def embed_lookup(tokens: jax.Array, embed_local: jax.Array | dict[str, jax.Array]) -> jax.Array:
     """Vocab-sharded embedding lookup immune to OOB HBM DMA reads on TPU.
 
     Clips `tokens - lo` strictly into `[0, V_local - 1]` prior to `mode="promise_in_bounds"`,
-    zeros out non-owning chips, and reduces across ('kv', 'rep').
+    zeros out non-owning chips, and reduces across ('kv', 'rep'). Supports both dense arrays
+    and per-row W8A16 dicts (``{"q": int8[V_local, D], "s_row": float32[V_local]}``), always
+    casting dequantized embeddings back to ``jnp.bfloat16``.
     """
+    toks = tokens.astype(jnp.int32)
+    if is_q8(embed_local):
+        q_mat = embed_local["q"]
+        v_local = q_mat.shape[0]
+        lo = chip_rank() * jnp.int32(v_local)
+        in_range = (toks >= lo) & (toks < lo + jnp.int32(v_local))
+        local_idx = jnp.clip(toks - lo, jnp.int32(0), jnp.int32(v_local - 1))
+        q_tok = q_mat.at[local_idx].get(mode="promise_in_bounds")
+        if "s_row" in embed_local:
+            s_tok = embed_local["s_row"].at[local_idx].get(mode="promise_in_bounds")
+            gathered = (q_tok.astype(jnp.float32) * s_tok.astype(jnp.float32)[..., None]).astype(jnp.bfloat16)
+        else:
+            gathered = (q_tok.astype(jnp.float32) * embed_local["s_col"].astype(jnp.float32)).astype(jnp.bfloat16)
+        out_local = jnp.where(in_range[..., None], gathered, jnp.zeros((), jnp.bfloat16))
+        return tp_psum(out_local)
+
     v_local = embed_local.shape[0]
     lo = chip_rank() * jnp.int32(v_local)
-    toks = tokens.astype(jnp.int32)
     in_range = (toks >= lo) & (toks < lo + jnp.int32(v_local))
     local_idx = jnp.clip(toks - lo, jnp.int32(0), jnp.int32(v_local - 1))
     gathered = embed_local.at[local_idx].get(mode="promise_in_bounds")
     out_local = jnp.where(in_range[..., None], gathered, jnp.zeros((), embed_local.dtype))
-    return lax.psum(out_local, ("kv", "rep"))
+    return tp_psum(out_local)
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +101,7 @@ def embed_lookup(tokens: jax.Array, embed_local: jax.Array) -> jax.Array:
 def _mtp_fuse_inputs(
     tokens: jax.Array,
     h_prev: jax.Array,
-    embed_local: jax.Array,
+    embed_local: jax.Array | dict[str, jax.Array],
     mtp_params: dict[str, Any],
     loc: LocalCfg,
 ) -> jax.Array:
@@ -100,7 +117,7 @@ def _mtp_fuse_inputs(
 def mtp_layer_forward(
     tokens: jax.Array,
     h_prev: jax.Array,
-    embed_local: jax.Array,
+    embed_local: jax.Array | dict[str, jax.Array],
     mtp_params: dict[str, Any],
     mtp_kv: dict[str, jax.Array],
     pos: jax.Array | int,
@@ -134,7 +151,7 @@ def mtp_layer_forward(
 def mtp_layer_forward_rows(
     tokens: jax.Array,
     h_prev: jax.Array,
-    embed_local: jax.Array,
+    embed_local: jax.Array | dict[str, jax.Array],
     mtp_params: dict[str, Any],
     mtp_kvs: list[dict[str, jax.Array]],
     positions: jax.Array,
@@ -173,7 +190,7 @@ def mtp_prefill_chunk(
     tokens: jax.Array,
     h_backbone: jax.Array,
     h_carry: jax.Array,
-    embed_local: jax.Array,
+    embed_local: jax.Array | dict[str, jax.Array],
     mtp_params: dict[str, Any],
     mtp_kv: dict[str, jax.Array],
     pos: jax.Array | int,
@@ -219,7 +236,7 @@ def mtp_sync_step_rows(
     tokens: jax.Array,
     h_carry_rows: list[jax.Array],
     h_backbone_rows: jax.Array,
-    embed_local: jax.Array,
+    embed_local: jax.Array | dict[str, jax.Array],
     mtp_params: dict[str, Any],
     mtp_kvs: list[dict[str, jax.Array]],
     positions: jax.Array,
@@ -278,8 +295,8 @@ def _sample_draft_from_probs(
 def mtp_start_rows_local(
     anchor_toks: jax.Array,
     h_carry_rows: list[jax.Array],
-    embed_local: jax.Array,
-    lm_head_local: jax.Array,
+    embed_local: jax.Array | dict[str, jax.Array],
+    lm_head_local: jax.Array | dict[str, jax.Array],
     mtp_params: dict[str, Any],
     mtp_kvs: list[dict[str, jax.Array]],
     positions: jax.Array,
@@ -430,8 +447,8 @@ def mtp_propose_rows_local(
     bonus: jax.Array,
     a: jax.Array,
     h_backbone: jax.Array,
-    embed_local: jax.Array,
-    lm_head_local: jax.Array,
+    embed_local: jax.Array | dict[str, jax.Array],
+    lm_head_local: jax.Array | dict[str, jax.Array],
     mtp_params: dict[str, Any],
     mtp_kvs: list[dict[str, jax.Array]],
     positions: jax.Array,

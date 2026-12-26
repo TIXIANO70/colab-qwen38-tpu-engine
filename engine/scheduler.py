@@ -74,12 +74,22 @@ def _copy_state_safe(state: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in snap.items() if not isinstance(v, float) or math.isfinite(v)}
 
 
+def _shard_nbytes(data: Any) -> int:
+    """Exact device byte footprint of a shard, handling sub-byte dtypes (e.g. int4) accurately."""
+    try:
+        bits = int(jax.dtypes.itemsize_bits(data.dtype))
+        return (int(data.size) * bits + 7) // 8
+    except Exception:  # noqa: BLE001
+        return int(data.nbytes)
+
+
 def free_gb_chip0(d0: Any) -> float:
     """Available HBM on chip 0 (GB) via exact per-shard accounting on `d0`.
 
     Returns `float('inf')` on CPU backends where `memory_stats()` omits `bytes_limit`
-    (CPU tests are bounded by `max_sets`). Summing `s.data.nbytes` over `addressable_shards`
-    matching `d0` is exact for arbitrary 2D `("kv", "rep")` shardings and skips deleted arrays.
+    (CPU tests are bounded by `max_sets`). Summing exact bit-width shard byte sizes over
+    `addressable_shards` matching `d0` is exact for arbitrary 2D `("kv", "rep")` shardings
+    (including sub-byte `int4` weights) and skips deleted arrays.
     """
     stats = d0.memory_stats()
     if not stats or "bytes_limit" not in stats:
@@ -91,7 +101,7 @@ def free_gb_chip0(d0: Any) -> float:
                 continue
             for shard in arr.addressable_shards:
                 if shard.device == d0:
-                    live_bytes += int(shard.data.nbytes)
+                    live_bytes += _shard_nbytes(shard.data)
         except Exception:  # noqa: BLE001 (array concurrently freed)
             continue
     return (float(stats["bytes_limit"]) - float(live_bytes)) / 1e9
@@ -313,16 +323,16 @@ class SnapStore:
         """Analytically compute exact host-RAM byte footprint for `pos` tokens before any TPU D2H."""
         cfg = self.eng.cfg
         n_chunks = int(math.ceil(int(pos) / cfg.snap_chunk))
-        n_kv = int(self.eng.mesh.shape["kv"])
+        n_kv_heads = int(self.eng.mesh.shape["kv"]) * int(self.eng.loc.h_kv_local)
         n_kv_layers = cfg.num_superblocks + (1 if self.eng.has_mtp else 0)
         act_bytes = int(jnp.dtype(self.eng.act_dtype).itemsize)
         if cfg.kv_dtype == "int8":
             kv_per_layer_chunk = (
-                n_kv * cfg.snap_chunk * (cfg.head_dim // 2) * 4
-                + 2 * (n_kv * cfg.snap_chunk * 4)
+                n_kv_heads * cfg.snap_chunk * (cfg.head_dim // 2) * 4
+                + 2 * (n_kv_heads * cfg.snap_chunk * 4)
             )
         else:
-            kv_per_layer_chunk = 2 * (n_kv * cfg.snap_chunk * cfg.head_dim * act_bytes)
+            kv_per_layer_chunk = 2 * (n_kv_heads * cfg.snap_chunk * cfg.head_dim * act_bytes)
         kv_bytes = n_chunks * n_kv_layers * kv_per_layer_chunk
         gdn_bytes = cfg.num_gdn_layers * (
             (cfg.linear_conv_kernel_dim - 1) * cfg.gdn_qkv_dim * act_bytes

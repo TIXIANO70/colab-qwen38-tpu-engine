@@ -716,7 +716,7 @@ class Qwen38Engine:
     def _build_embed(self, name: str) -> Callable[..., Any]:
         emb_sp = self.specs["embed"]
 
-        def _fn(tokens: jax.Array, embed_w: jax.Array) -> jax.Array:
+        def _fn(tokens: jax.Array, embed_w: jax.Array | dict[str, jax.Array]) -> jax.Array:
             return self._smap(embed_lookup, (_R, emb_sp), _R)(tokens, embed_w)
 
         return self._jit(_fn, name, ())
@@ -725,8 +725,12 @@ class Qwen38Engine:
         """Fuse [anchor, drafts] concat + vocab-sharded embed_lookup inside 1 AOT program."""
         emb_sp = self.specs["embed"]
 
-        def _fn(anchor_toks: jax.Array, drafts: jax.Array, embed_w: jax.Array) -> jax.Array:
-            def _local(anc_l: jax.Array, dr_l: jax.Array, emb_l: jax.Array) -> jax.Array:
+        def _fn(
+            anchor_toks: jax.Array, drafts: jax.Array, embed_w: jax.Array | dict[str, jax.Array]
+        ) -> jax.Array:
+            def _local(
+                anc_l: jax.Array, dr_l: jax.Array, emb_l: jax.Array | dict[str, jax.Array]
+            ) -> jax.Array:
                 toks_4 = jnp.concatenate([anc_l.astype(jnp.int32)[:, None], dr_l.astype(jnp.int32)], axis=1)
                 return embed_lookup(toks_4, emb_l)
 
@@ -1126,12 +1130,20 @@ class Qwen38Engine:
                             ks_s = lax.dynamic_slice(c["ks"], (start,), (chunk,))
                             vs_s = lax.dynamic_slice(c["vs"], (start,), (chunk,))
                         else:
-                            ks_s = lax.dynamic_slice(
-                                c["ks"].reshape(loc.h_kv_local, loc.max_len), (0, start), (loc.h_kv_local, chunk)
-                            ).reshape(-1)
-                            vs_s = lax.dynamic_slice(
-                                c["vs"].reshape(loc.h_kv_local, loc.max_len), (0, start), (loc.h_kv_local, chunk)
-                            ).reshape(-1)
+                            ks_s = jnp.concatenate(
+                                [
+                                    lax.dynamic_slice(c["ks"], (jnp.int32(h * loc.max_len) + start,), (chunk,))
+                                    for h in range(loc.h_kv_local)
+                                ],
+                                axis=0,
+                            )
+                            vs_s = jnp.concatenate(
+                                [
+                                    lax.dynamic_slice(c["vs"], (jnp.int32(h * loc.max_len) + start,), (chunk,))
+                                    for h in range(loc.h_kv_local)
+                                ],
+                                axis=0,
+                            )
                         out.append({"kv": kv_s, "ks": ks_s, "vs": vs_s})
                     else:
                         k_s = lax.dynamic_slice(c["k"], (0, start, 0), (loc.h_kv_local, chunk, loc.head_dim))
@@ -1160,16 +1172,16 @@ class Qwen38Engine:
                             ks_n = lax.dynamic_update_slice(c["ks"], s["ks"], (start,))
                             vs_n = lax.dynamic_update_slice(c["vs"], s["vs"], (start,))
                         else:
-                            ks_n = lax.dynamic_update_slice(
-                                c["ks"].reshape(loc.h_kv_local, loc.max_len),
-                                s["ks"].reshape(loc.h_kv_local, chunk),
-                                (0, start),
-                            ).reshape(-1)
-                            vs_n = lax.dynamic_update_slice(
-                                c["vs"].reshape(loc.h_kv_local, loc.max_len),
-                                s["vs"].reshape(loc.h_kv_local, chunk),
-                                (0, start),
-                            ).reshape(-1)
+                            ks_n = c["ks"]
+                            vs_n = c["vs"]
+                            for h in range(loc.h_kv_local):
+                                h_off = jnp.int32(h * loc.max_len) + start
+                                ks_n = lax.dynamic_update_slice(
+                                    ks_n, s["ks"][h * chunk : (h + 1) * chunk], (h_off,)
+                                )
+                                vs_n = lax.dynamic_update_slice(
+                                    vs_n, s["vs"][h * chunk : (h + 1) * chunk], (h_off,)
+                                )
                         out.append({"kv": kv_n, "ks": ks_n, "vs": vs_n})
                     else:
                         k_n = lax.dynamic_update_slice(c["k"], s["k"], (0, start, 0))

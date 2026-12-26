@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 VALID_KV_DTYPES = frozenset({"bf16", "int8"})
-VALID_WEIGHT_DTYPES = frozenset({"bf16", "w8a16"})
+VALID_WEIGHT_DTYPES = frozenset({"bf16", "w8a16", "w4a16"})
 VALID_GDN_BACKENDS = frozenset({"xla", "pallas"})
 VALID_GDN_CHUNK_PRECS = frozenset({"highest", "default"})
 VALID_GDN_REC_PRECS = frozenset({"f32", "bf16"})
@@ -105,6 +105,8 @@ class Cfg:
     kv_dtype: str = "bf16"
     weight_dtype: str = "bf16"
     quant_min_size: int = 1 << 20
+    quant_group_size: int = 128
+    quant_embed_lm_head: bool = False
     gdn_backend: str = "xla"
     gdn_chunk_prec: str = "highest"
     gdn_rec_prec: str = "f32"
@@ -185,6 +187,25 @@ class Cfg:
             raise ValueError(f"weight_dtype must be one of {sorted(VALID_WEIGHT_DTYPES)}, got {self.weight_dtype!r}")
         if self.quant_min_size < 0:
             raise ValueError(f"quant_min_size must be >= 0, got {self.quant_min_size}")
+        if self.quant_group_size <= 0 or self.quant_group_size % 8 != 0:
+            raise ValueError(
+                f"quant_group_size must be a positive multiple of 8, got {self.quant_group_size}"
+            )
+        if self.weight_dtype == "w4a16":
+            gsz = self.quant_group_size
+            w4_in_dims = (
+                ("hidden_size", self.hidden_size),
+                ("intermediate_size", self.intermediate_size),
+                ("gdn_v_dim", self.gdn_v_dim),
+                ("num_attention_heads * head_dim", self.full_q_dim),
+                ("2 * hidden_size", 2 * self.hidden_size),
+            )
+            for name, dim in w4_in_dims:
+                if dim % gsz != 0:
+                    raise ValueError(
+                        f"W4A16 input dimension {name} ({dim}) must be divisible by "
+                        f"quant_group_size ({gsz})"
+                    )
         if self.gdn_backend not in VALID_GDN_BACKENDS:
             raise ValueError(f"gdn_backend must be one of {sorted(VALID_GDN_BACKENDS)}, got {self.gdn_backend!r}")
         if self.gdn_chunk_prec not in VALID_GDN_CHUNK_PRECS:
@@ -299,6 +320,8 @@ class Cfg:
         kv_block = int(math.gcd(cls.kv_block, max_len) if kv_block_raw is None else kv_block_raw)
         snap_chunk_raw = overrides.pop("snap_chunk", None)
         snap_chunk = int(math.gcd(cls.snap_chunk, max_len) if snap_chunk_raw is None else snap_chunk_raw)
+        quant_group_size_raw = overrides.pop("quant_group_size", None)
+        quant_embed_lm_head_raw = overrides.pop("quant_embed_lm_head", None)
 
         mtp_layers = _pick(
             tc.get("mtp_num_hidden_layers"),
@@ -342,6 +365,10 @@ class Cfg:
             "kv_block": kv_block,
             "snap_chunk": snap_chunk,
         }
+        if quant_group_size_raw is not None:
+            params["quant_group_size"] = int(quant_group_size_raw)
+        if quant_embed_lm_head_raw is not None:
+            params["quant_embed_lm_head"] = bool(quant_embed_lm_head_raw)
         params.update(overrides)
         return cls(**params)
 
@@ -371,6 +398,19 @@ class Cfg:
                 f"Local Q heads ({h_q_local}) must be divisible by local KV heads ({h_kv_local}) "
                 f"for mesh (n_kv={n_kv}, n_rep={n_rep})"
             )
+        if self.weight_dtype == "w4a16":
+            gsz = self.quant_group_size
+            w4_row_checks = (
+                ("intermediate_size", self.intermediate_size),
+                ("gdn_v_dim", self.gdn_v_dim),
+                ("num_attention_heads * head_dim", self.full_q_dim),
+            )
+            for name, in_dim in w4_row_checks:
+                if (in_dim // gsz) % tp != 0:
+                    raise ValueError(
+                        f"W4A16 row-sharded {name} groups ({in_dim} // {gsz} = {in_dim // gsz}) "
+                        f"must be divisible by {tp} for mesh (n_kv={n_kv}, n_rep={n_rep})"
+                    )
 
     def local(self, n_kv: int = 4, n_rep: int = 2) -> LocalCfg:
         """Return validated per-chip local geometry for a 2D (n_kv, n_rep) mesh."""
