@@ -323,14 +323,18 @@ def detect_snap_host_gb(*, override: float | None = None) -> tuple[float, list[s
 def check_tpu(*, allow_multi_chip: bool = False, allow_cpu: bool = False) -> tuple[bool, dict[str, Any]]:
     """Verify JAX, TPU v6e-1 device geometry, Pallas Mosaic, and `ml_dtypes.int4`."""
     errors: list[str] = []
-    info: dict[str, Any] = {}
+    info: dict[str, Any] = {
+        "vfio_devices": sorted(str(p) for p in Path("/dev/vfio").glob("*")) if Path("/dev/vfio").is_dir() else [],
+        "accel_devices": sorted(str(p) for p in Path("/dev").glob("accel*")),
+        "tpu_library_path": os.environ.get("TPU_LIBRARY_PATH", ""),
+    }
 
     try:
         import jax  # noqa: PLC0415
 
         info["jax_version"] = jax.__version__
     except Exception as exc:  # noqa: BLE001
-        return False, {"ok": False, "errors": [f"Failed to import jax: {exc}"]}
+        return False, {**info, "ok": False, "errors": [f"Failed to import jax: {exc}"]}
 
     try:
         devices = jax.devices()
@@ -339,6 +343,11 @@ def check_tpu(*, allow_multi_chip: bool = False, allow_cpu: bool = False) -> tup
 
     n_dev = len(devices)
     platform = devices[0].platform if devices else "none"
+    if platform != "tpu":
+        try:
+            jax.devices("tpu")
+        except Exception as exc:  # noqa: BLE001
+            info["tpu_init_error"] = str(exc)[:400]
     device_kind = str(getattr(devices[0], "device_kind", "")) if devices else ""
     stats = (devices[0].memory_stats() or {}) if devices else {}
     bytes_limit = int(stats.get("bytes_limit", 0))
